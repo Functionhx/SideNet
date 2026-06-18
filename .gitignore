@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local editor / Claude Code settings
+.claude/
+
+# Checkpoints & training logs (re-add explicitly if you want to ship a model)
+*.pth
+*.ckpt
+runs/
+wandb/

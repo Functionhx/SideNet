@@ -1,0 +1,28 @@
+data:
+  data_dir: /home/as/vllm/DeepLearning/pc_yolo/bitfsd-generator/output/sidenet_data
+  val_ratio: 0.2
+  input_mode: xyzs
+  exclude_dirs: [_flip, _test]
+
+model:
+  architecture: dgcnn
+  dropout: 0.1
+  dgcnn_k: 16
+  dgcnn_dims: [64, 64, 128]
+
+training:
+  epochs: 300
+  batch_size: 16
+  lr: 0.001
+  weight_decay: 0.01
+
+augmentation:
+  enabled: true
+  rot_range: 0.2618
+  scale_range: [0.97, 1.03]
+  noise_std: 0.02
+  flip_prob: 0.5
+
+save:
+  save_dir: /home/as/vllm/DeepLearning/pc_yolo/bitfsd-generator/output/sidenet_ckpt
+  checkpoint_name: dgcnn.pth

@@ -1,0 +1,21 @@
+data:
+  data_dir: /home/as/vllm/DeepLearning/pc_yolo/bitfsd-generator/output/sidenet_data
+  val_ratio: 0.2
+  input_mode: xyzs
+  exclude_dirs: [_flip, _test]
+
+model:
+  architecture: knn
+  knn_k: 5
+  # knn_weighted: true  # weight by inverse distance instead of majority vote
+
+training:
+  epochs: 1
+  batch_size: 1
+  lr: 0.0
+
+augmentation:
+  enabled: false
+
+save:
+  save_dir: null

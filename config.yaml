@@ -1,0 +1,37 @@
+# SideNet training configuration
+# Usage: python train_sidenet.py [config.yaml]
+
+data:
+  data_dir: /home/as/vllm/DeepLearning/pc_yolo/bitfsd-generator/output/sidenet_data
+  val_ratio: 0.2
+  input_mode: xyzs          # xyzs = include score channel (always 1.0 for GT)
+  exclude_dirs: [_flip, _test]  # skip these subdirs (label inconsistency)
+  # normalize: center            # DISABLED: centroid centering hurt accuracy (92%→74%)
+                                 # world coords provide useful global track context
+
+model:
+  architecture: pointnet2  # transformer | dgcnn
+  d_model: 64
+  nhead: 4
+  num_layers: 3
+  dim_feedforward: 128
+  dropout: 0.15
+  dgcnn_k: 16             # only for dgcnn architecture
+  dgcnn_dims: [64, 64, 128]
+
+training:
+  epochs: 200
+  batch_size: 16
+  lr: 0.001
+  weight_decay: 0.01
+
+augmentation:
+  enabled: true
+  rot_range: 0.2618          # ±15° around Z
+  scale_range: [0.97, 1.03]
+  noise_std: 0.02
+  flip_prob: 0.5             # random Y-mirror + label swap
+
+save:
+  save_dir: /home/as/vllm/DeepLearning/pc_yolo/bitfsd-generator/output/sidenet_ckpt
+  checkpoint_name: sidenet.pth
