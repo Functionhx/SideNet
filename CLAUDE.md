@@ -1,65 +1,58 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+## Project contract
 
-## About
+SideNet is a post-detection, per-cone boundary-side classifier for FSD. The recommended baseline is DGCNN.
 
-SideNet is a lightweight Transformer-based Left/Right classifier for FSD cone detection. It takes detected cone coordinates as input and outputs per-cone Left/Right labels. It runs as a post-processing stage after the LiDAR detector (e.g., CenterPoint) — the detector's argmax/NMS decoding breaks differentiability, so SideNet trains independently on ground-truth coordinates.
+- Target: `track_global` directed boundary side.
+- Input frame: `ego` / LiDAR, `+x forward`, `+y left`.
+- Default input: `xyz`; generator scores are constants and must not masquerade as detector confidence.
+- Output: class probability aligned one-to-one with input detections (`0=Left`, `1=Right`).
+- Reverse driving: track-global labels stay fixed; ego-relative labels swap. Do not conflate the two.
+- Reflection augmentation: mirror ego Y and swap Left/Right.
 
-## Architecture
+The full rationale and unresolved system-level risks are in `docs/ENGINEERING_REVIEW.md`.
 
-```
-Input cones (N, D) where D depends on input_mode
-        │
-  ┌─────┴─────┐
-  │ input_proj │  Linear(D→32) + ReLU       ──→ token feat (32)
-  │ pos_enc    │  sin/cos over x,y at 8 freq ──→ pos embed (32)
-  └─────┬─────┘
-        ▼
-  concat → (N, 64) → LayerNorm
-        │
-        ▼
-  TransformerEncoder ×3 (d=64, nhead=4, FFN=128, dropout=0.1)
-        │
-        ▼
-  Linear(64→2) → Left/Right logits
-```
-
-Self-attention operates across cones within the same frame — cones "look at" their spatial neighbors to infer side using relative position.
-
-## Training
+## Commands
 
 ```bash
-cd /home/as/vllm/pc_yolo/SideNet
-conda activate openpcdet
-python train_sidenet.py --epochs 200 --lr 0.001
+# Generate manifest-backed ego-frame data first
+cd ../bitfsd-generator
+.venv/bin/python main.py collect --config config/perceive.yaml
+
+# Train/evaluate from SideNet
+cd ../SideNet
+python train_sidenet.py configs/dgcnn.yaml
+python infer.py --ckpt runs/dgcnn/dgcnn.pth \
+  --data-dir ../bitfsd-generator/output/sidenet_data_ego
+
+# Tests (global ROS plugins may require autoload to be disabled)
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q
 ```
 
-### Data format
+## Data and split invariants
 
-Labels from the bitfsd-generator pipeline (see `bitfsd-generator/src/server.py`). Each frame is `cloud_{id}.txt`, one cone per line:
+- `dataset_manifest.yaml` controls which track directories belong to the corpus.
+- Every track directory must contain `metadata.yaml` with `coordinate_frame` and `side_semantics`.
+- Missing metadata fails closed unless a legacy config explicitly opts in.
+- Default split is deterministic `track_holdout`; derived track variants stay in the same family. `training.seed` and `split.seed` are separate so model repeats share one fold.
+- `split_manifest.json` records exact frame ids and a dataset SHA-256.
+- `configs/dgcnn_legacy_random.yaml` is reproduction-only and must not be used for generalization claims.
 
-```
-x y z dx dy dz heading class_name Left|Right
-```
+## Training invariants
 
-The `dx dy dz heading` fields are ignored by the loader — only `x y z` and the side label matter.
+- Do not reintroduce cross-frame zero padding into DGCNN/PointNet/PointNet++.
+- `input_mode` must be applied through `select_input_features` before model forward.
+- Save both best-selection-metric and last-epoch states.
+- Report micro, macro-frame, macro-track, and worst-track metrics.
+- The train-reference k-NN baseline must never read validation-frame neighbor GT labels.
 
-### Train/val split
+## Detector integration
 
-Hardcoded in `train_sidenet.py`: frames 0-24 as train, 25-29 as val. Loaded from `bitfsd-annotator/data/center0/label/`.
+OpenPCDet `pred_boxes[:, :3]` are LiDAR-frame coordinates and can be passed to `infer.SideNetPredictor.predict_detected_cones` with `pred_scores`. A checkpoint coordinate mismatch is an error; never bypass it by relabeling the frame in configuration.
 
-### Data augmentation
+False positives have no binary side ground truth. Use detector filtering, confidence-based abstention, boundary-association rejection, or explicitly upgrade the whole contract to `Cone_Unknown`/three classes.
 
-Per-frame Z-rotation (±15°), scale jitter (±3%), and coordinate noise (σ=0.02). These transforms preserve Left/Right labels — no flips, since flipping X/Y would swap Left↔Right.
+## Architecture notes
 
-## Model variants
-
-`sidenet.py` supports three input modes via `input_mode`:
-- `xy` (2 dims) — x, y only
-- `xyz` (3 dims) — x, y, z
-- `xyzs` (4 dims) — x, y, z, score (default for training)
-
-## Key constraint
-
-SideNet is **two-stage only**. It cannot be jointly trained end-to-end with a detector because the detector's output path (argmax → NMS) is non-differentiable. See `docs/backprop_and_differentiability.md` for the full explanation.
+`sidenet.py` contains Transformer, DGCNN, PointNet++, and PointNet plus a shared `build_model` factory. DGCNN is geometric deep learning but not strictly SE(2)-equivariant. Do not add a steerable/equivariant stack until ego-frame track-holdout stress tests isolate a transform-specific failure.

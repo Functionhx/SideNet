@@ -1,207 +1,221 @@
 # SideNet
 
-<p>
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.x-blue.svg">
-  <img alt="PyTorch" src="https://img.shields.io/badge/Framework-PyTorch-ee4c2c.svg">
-  <img alt="Task" src="https://img.shields.io/badge/Task-Cone%20Left%2FRight-yellow.svg">
-  <img alt="License" src="https://img.shields.io/badge/License-MIT-green.svg">
-</p>
+SideNet 是 FSD 锥桶检测后的边界侧别分类器：输入一帧检测锥桶集合，输出与每个输入锥桶一一对应的 `Left/Right` 概率。当前推荐 baseline 是 DGCNN；PointNet、PointNet++、Transformer 和两个非学习 baseline 用于对照。
 
-**FSD（大学生无人方程式）锥桶左右（Left / Right）分类器。** SideNet 是一个轻量神经网络，挂在 3D 检测器（如 PointPillars / CenterPoint）**之后**，对每个检测到的锥桶判定它属于赛道**左边界**还是**右边界**。训练数据由配套的 [bitfsd-generator](https://github.com/Functionhx/bitfsd-generator) 产出。
+工程设计与证据审计见 [`docs/ENGINEERING_REVIEW.md`](docs/ENGINEERING_REVIEW.md)。
 
-> 📖 本文档**以中文为主**，English version is available [below ↓](#english)
+## 当前结论
 
----
+- 默认任务语义是 **track-global directed side**：Left/Right 相对赛道规定的 canonical driving direction，而不是任意瞬时 ego heading。
+- 默认输入是 **ego/LiDAR frame**，采用 `+x forward, +y left`。bitfsd-generator 会执行
+  \[
+  p_i^E=R(-\psi_E)(p_i^W-t_E)
+  \]
+  并在每个 track 的 `metadata.yaml` 中记录契约。
+- 默认评测是 **track-family holdout**，固定 seed、保存 split manifest，并报告 per-track/worst-track 指标。
+- 历史 95.6% 已按 legacy world-coordinate + random-frame 条件完整复现到 94.68%（4113/4344）；能力量级成立，但不能当作 unseen-track 或闭环结论。
+- 严格 SE(2)/E(2)-equivariant network 暂不作为默认下一步；先验证 ego-frame DGCNN 的 grouped generalization 和 downstream boundary KPI。
 
-## 🎯 解决什么问题
+## 系统边界
 
-FSD 比赛里赛车靠锥桶识别赛道边界：**蓝桶 = 左边界、黄桶 = 右边界**。但 PointPillars 等 3D 检测器通常只回答「这里有一个锥桶」，输出标签统一是 `Cone`，**不区分左右**。左右信息要么靠手工几何规则（离中线左侧 = Left），要么干脆不做。
-
-SideNet 把「左右分类」单独拎出来做成一个后处理网络：输入检测到的锥桶坐标，输出每个锥桶的 Left / Right 标签。
-
-### 为什么是「两阶段」而不是端到端
-
-检测器的输出路径（`argmax → NMS`）**不可微**，梯度无法从左右分类回传到检测器。因此 SideNet **只能两阶段**：检测器先出框，SideNet 在 GT / 检测坐标上独立训练。详见 [`docs/backprop_and_differentiability.md`](docs/backprop_and_differentiability.md)。
-
----
-
-## 📊 Benchmark
-
-单赛道内随机 80/20 切分，714 帧、约 22000 个锥桶：
-
-| 方法            | 验证准确率   | 参数量 | 核心思路                          |
-| --------------- | ----------- | ------ | --------------------------------- |
-| k-NN (k=5)      | 47.3%       | 0      | 纯几何近邻投票，约等于瞎猜        |
-| PointNet        | 79.9%       | 1.1M   | 全局 max pool                     |
-| PointNet++      | 83.1%       | 65K    | 层次采样 + 插值                   |
-| Transformer     | 92.4%       | 100K   | 自注意力，跨锥桶看相对位置        |
-| **DGCNN**       | **95.6%**   | 91K    | EdgeConv（显式编码 k-NN 边特征）  |
-
-**关键发现：**
-
-- k-NN 仅 47% → 说明「空间近邻直接投票」无用，左右靠的不是谁离得近；
-- DGCNN 的 EdgeConv 显式编码 `(邻居坐标 − 自身坐标)`，捕捉局部几何，显著优于 Transformer 的隐式注意力；
-- PointNet++ 的采样在小点集（约 30 点/帧）上丢信息，反而不如扁平结构；
-- DGCNN 仅 91K 参数、推理 < 1 ms/帧，适合上车部署。
-
-> ⚠️ 当前为单赛道内随机切分（同一赛道的帧同时出现在 train/val）。按赛道 hold-out 的泛化评测见 `advisory_report.md` 中的后续计划。
-
----
-
-## 🏗️ 模型架构
-
-默认的 Transformer 变体：
-
-```
-输入锥桶 (N, D)，D 取决于 input_mode
-        │
-  ┌─────┴─────┐
-  │ input_proj │  Linear(D→32) + ReLU         ──→ token 特征 (32)
-  │ pos_enc    │  对 x,y 做 8 频 sin/cos 编码  ──→ 位置嵌入 (32)
-  └─────┬─────┘
-        ▼  concat → (N, 64) → LayerNorm
-        ▼
-  TransformerEncoder ×3  (d=64, nhead=4, FFN=128, dropout=0.1)
-        ▼
-  Linear(64 → 2) → Left/Right logits
+```text
+LiDAR → PointPillars / CenterPoint → detected cones in LiDAR frame
+      → SideNet probabilities → boundary association
+      → centerline/path → controller
 ```
 
-自注意力在**同一帧内的锥桶之间**进行——锥桶「看」它的空间邻居，靠相对位置推断左右。
+SideNet 不负责检测，也不凭空消除 false positive。binary 模式下 FP 必须由 detector threshold、SideNet abstention 或 boundary association 拒绝。训练文件默认排除 FP；generator 可显式导出 `Cone_Unknown`，但这要求把 `data.num_classes` 和系统接口一起升级为三分类。
 
-`sidenet.py` 支持三种输入模式（`input_mode`）：`xy`（仅 x,y）、`xyz`、`xyzs`（含 score 通道，训练默认）。
+## 数据生成
 
----
-
-## 🚀 安装
-
-需要 PyTorch（建议复用 OpenPCDet 的 `openpcdet` conda 环境）：
+先从相邻的 bitfsd-generator 生成新的 manifest-backed ego-frame 数据：
 
 ```bash
-git clone git@github.com:Functionhx/SideNet.git
-cd SideNet
-conda activate openpcdet        # 或任意装好 torch / numpy / pyyaml 的环境
+cd ../bitfsd-generator
+.venv/bin/python main.py collect --config config/perceive.yaml
 ```
 
----
+默认输出到：
 
-## 📖 训练与推理
+```text
+bitfsd-generator/output/sidenet_data_ego/
+├── dataset_manifest.yaml
+├── FSE22/
+│   ├── metadata.yaml
+│   ├── cloud_0.txt
+│   └── ...
+└── ...
+```
 
-训练入口 `train_sidenet.py`，可传配置文件或用命令行覆盖超参：
+每个 `cloud_N.txt` 的 canonical v1 格式为：
+
+```text
+x y z dx dy dz heading score class_name
+```
+
+其中 `class_name` 为 `Cone_Left` 或 `Cone_Right`。generator 合成 score 目前仍为常数，因此推荐配置使用 `input_mode: xyz`；只有用真实 detector predictions 训练时才建议启用 `xyzs`。
+
+`dataset_manifest.yaml` 是数据源真相。loader 不再扫描并静默纳入 output 下的遗留目录；缺失 metadata 时默认 fail closed。旧数据只能通过明确的 legacy config 使用。
+
+### Side 语义和 flip
+
+- `side_semantics: track_global`：逆向行驶时 boundary identity 不交换。
+- `side_semantics: ego_relative`：逆向行驶时 Left/Right 交换。
+- 默认 collection 不生成 reverse `_flip` 数据。
+- 训练时的 Y reflection 表示对有向 ego-frame 几何做镜像，因此同步执行 `Left ↔ Right` label permutation。
+
+## 训练
 
 ```bash
-# 用某个架构配置训练（configs/ 下有 knn / pointnet / pointnet2 / transformer / dgcnn）
+# 推荐：ego-frame DGCNN + track-family holdout
 python train_sidenet.py configs/dgcnn.yaml
 
-# 或命令行覆盖（config 位置参数可省略，回落到 config.yaml）
-python train_sidenet.py --epochs 200 --lr 0.001 --batch_size 16
+# 其他模型和 baseline
+python train_sidenet.py configs/pointnet.yaml
+python train_sidenet.py configs/pointnet2.yaml
+python train_sidenet.py configs/transformer.yaml
+python train_sidenet.py configs/knn.yaml
+python train_sidenet.py configs/lateral.yaml
 ```
 
-可覆盖参数：`--epochs`、`--lr`、`--batch_size`、`--save_dir`、`--data_dir`。
-
-推理 / 评测：
+命令行覆盖会更新真实的 nested config：
 
 ```bash
-python infer.py --ckpt /path/to/sidenet.pth --data-dir /path/to/sidenet_data
-python infer.py --ckpt /path/to/sidenet.pth --data-dir /path/to/data --no-gt   # 无 GT，仅预测
+python train_sidenet.py configs/dgcnn.yaml \
+  --epochs 50 --lr 0.0005 --batch-size 8 --seed 7 --device cuda
 ```
 
-> 配置文件里的 `data_dir` / `save_dir` 默认指向本机绝对路径，请按你的环境修改 `config.yaml` 与 `configs/*.yaml`。
+`--seed` 只改变 model/augmentation seed，保持 fold 不变；只有显式 `--split-seed` 才改变自动生成的 split。配置已给出 `val_groups` 时，fold 不随二者变化。
 
-### 数据格式
+默认 holdout groups 为 `FSCZ24 / FSG24 / FSS22`。`FSE22_test` 与 `FSE22`、`FSS22_V1/V2`、`_flip` 和同源 synthetic seed variants 会自动归入同一个 track family，避免跨 split。
 
-数据来自 [bitfsd-generator](https://github.com/Functionhx/bitfsd-generator) 的感知导出。每帧一个 `cloud_{id}.txt`，每行一个锥桶：
+每次训练保存：
 
 ```text
-x y z dx dy dz heading class_name Left|Right
+runs/<architecture>/
+├── <architecture>.pth          # selection metric 最优 epoch
+├── <architecture>.last.pth     # 最后一 epoch
+├── split_manifest.json         # frame ids、track groups、dataset SHA-256
+└── metrics.jsonl               # micro/balanced/F1/calibration/macro/worst-track
 ```
 
-加载器只用 `x y z` 和末尾的 Left / Right 标签，中间的 `dx dy dz heading` 被忽略。
+checkpoint 还记录 SideNet Git commit、dirty-worktree 标记、Python/PyTorch 版本和完整 resolved config；generator manifest 同样记录 generator commit/dirty 状态。
 
-**数据增强**（保持左右标签不变）：绕 Z 轴旋转（±15°）、尺度抖动（±3%）、坐标噪声（σ=0.02）。注意**不做翻转**——翻转 X/Y 会交换左右。
+训练不再把不同长度的 frame padding 后送入 DGCNN/PointNet/PointNet++；一个 optimizer batch 仍可累积多个 frame，但每个 set 独立 forward，避免 padding 污染 k-NN/global feature。
 
----
+### 历史 random-frame 条件
 
-## 📁 项目结构
+最小 E0→E2 对照可直接使用三份固定配置：
 
+```bash
+# E0: historical world coordinates + deterministic random-frame smoke
+python train_sidenet.py configs/dgcnn_legacy_random.yaml
+
+# E1: same world corpus + track-family holdout
+python train_sidenet.py configs/dgcnn_world_track_holdout.yaml
+
+# E2: regenerated ego corpus + the same track-family holdout
+python train_sidenet.py configs/dgcnn.yaml
 ```
+
+该配置显式列出历史 15 个目录、声明 world frame 并固定 random split seed，只用于 E0 reproducibility smoke test，不代表泛化评测。
+
+## 推理与 detector 接入
+
+### 有 GT 的 manifest dataset
+
+```bash
+python infer.py \
+  --ckpt runs/dgcnn/dgcnn.pth \
+  --data-dir ../bitfsd-generator/output/sidenet_data_ego
+```
+
+v2 checkpoint 默认只评测其 `split_manifest` 记录的 validation frames，并校验 dataset SHA-256；需要诊断整个 corpus 时显式加 `--all-frames`。不要用 `--allow-dataset-mismatch` 生成正式结果。
+
+### 无 GT 的 detector 文本
+
+`--no-gt` 现在会保留行尾仅为 `Cone` 的检测结果，并读取倒数第二列 score：
+
+```bash
+python infer.py \
+  --ckpt runs/dgcnn/dgcnn.pth \
+  --data-dir /path/to/detector_frames \
+  --no-gt --coordinate-frame ego --allow-legacy-data \
+  --min-confidence 0.7 --output-dir runs/predictions
+```
+
+低于 `--min-confidence` 的结果输出为 `Unknown`，不会被强制计为某一侧。
+
+Python adapter 可直接接 OpenPCDet `pred_boxes` / `pred_scores`：
+
+```python
+from infer import SideNetPredictor
+
+predictor = SideNetPredictor("runs/dgcnn/dgcnn.pth")
+side, confidence, probability = predictor.predict_detected_cones(
+    pred_boxes[:, :3], pred_scores
+)
+```
+
+adapter 会校验 checkpoint 的 coordinate contract；不能用命令行参数把 world-trained checkpoint 伪装成 ego-frame model。
+
+## 模型
+
+| 名称 | 当前角色 | 主要性质 |
+|---|---|---|
+| Lateral sign | ego-frame sanity baseline | `y>=0 → Left`；不学习 |
+| train-reference k-NN | deployable point baseline | 从 train points 投票；不再读取同帧 GT neighbor label |
+| PointNet | set-global baseline | per-point MLP + global max pool |
+| PointNet++ | hierarchical baseline | deterministic FPS，支持小于 sampling count 的 frame |
+| Transformer | global-context baseline | all-to-all self-attention |
+| DGCNN | 推荐 baseline | dynamic k-NN + EdgeConv；不是严格 SE(2)-equivariant |
+
+`input_mode: xy / xyz / xyzs` 现在会真正选择 2/3/4 个输入通道，所有模型均覆盖小点集回归测试。
+
+## 历史结果：只作为项目过程记录
+
+旧 README 报告过以下 random-frame 数字：
+
+| 方法 | 报告 accuracy | 当前 artifact 状态 |
+|---|---:|---|
+| k-NN oracle heuristic | 47.3% | 旧实现已替换；不可部署 |
+| PointNet | 79.9% | checkpoint metadata 约 79.85% |
+| PointNet++ | 83.1% | checkpoint metadata 约 83.12% |
+| Transformer | 92.4% | 现存 checkpoint metadata 约 91.25%，不一致 |
+| DGCNN | 历史 95.6%；本次 94.68% | 已保存 best/last checkpoint、split、metrics 与独立 eval |
+
+这些值来自 world-coordinate、近重复 observation 的 random frame split，模型间也未保存共同 split；不能与新 track-holdout 结果横向混用。新的实验结果应从 `metrics.jsonl + split_manifest.json + checkpoint` 联合发布。
+
+## 测试
+
+环境中若安装了不兼容的全局 pytest plugin，可禁用自动加载：
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q
+```
+
+测试覆盖 coordinate contract、manifest/stale-directory 行为、family split、reflection label permutation、CLI override、无 GT parser、全部 input mode、DGCNN 单点和 PointNet++ deterministic small-N。
+
+## 项目结构
+
+```text
 SideNet/
-├── sidenet.py            # 模型定义（Transformer / DGCNN / PointNet / PointNet++ / k-NN）
-├── train_sidenet.py      # 训练入口（数据加载 / 增强 / 训练循环）
-├── infer.py              # 推理与评测
-├── config.yaml           # 默认训练配置
-├── configs/              # 各架构对比配置：knn / pointnet / pointnet2 / transformer / dgcnn
-├── docs/
-│   └── backprop_and_differentiability.md   # 为何只能两阶段：可微性分析
-├── advisory_report.md    # 项目阶段汇报（问题定义 / benchmark / 投稿方向讨论）
-└── CLAUDE.md             # 架构与约定速查
+├── sidenet.py                 # 模型与 model factory
+├── sidenet_data.py            # 数据契约、loader、augmentation、split
+├── train_sidenet.py           # 可复现训练/评测/checkpoint
+├── infer.py                   # 评测、no-GT CLI、detector adapter
+├── config.yaml                # 推荐 DGCNN 配置
+├── configs/                   # 模型、baseline、legacy E0 配置
+├── tests/                     # 回归测试
+└── docs/
+    ├── ENGINEERING_REVIEW.md
+    └── backprop_and_differentiability.md
 ```
 
----
+## English summary
 
-## 🔗 相关项目
+SideNet classifies detected FSD cones into directed track-boundary sides. The recommended pipeline uses ego/LiDAR-frame coordinates, manifest-backed datasets, deterministic track-family holdouts, best/last checkpoints, and per-track tail metrics. A full legacy-condition run reproduced the historical capability scale at 94.68%, but this is not an unseen-track or closed-loop result. See the engineering review for the full system argument and experiment gates.
 
-- **[bitfsd-generator](https://github.com/Functionhx/bitfsd-generator)** —— FSD 赛道与感知数据合成平台，产出 SideNet 的训练数据。
-- **[OpenPCDet](https://github.com/open-mmlab/OpenPCDet)** —— 上游 3D 检测器（PointPillars / CenterPoint）的训练框架。
-
----
-<a name="english"></a>
-
-## English
-
-**A Left/Right cone classifier for Formula Student Driverless (FSD).** SideNet is a lightweight network that runs **after** a 3D detector (PointPillars / CenterPoint) and decides, for each detected cone, whether it belongs to the **left** or **right** track boundary. Training data is produced by the companion [bitfsd-generator](https://github.com/Functionhx/bitfsd-generator).
-
-### The problem
-
-FSD cars read track boundaries from cones: **blue = left, yellow = right**. But detectors usually only say "there is a cone" (label `Cone`) without a side. SideNet adds the side as a post-processing step.
-
-It is **two-stage only**: the detector's `argmax → NMS` decode is non-differentiable, so gradients can't flow back from the side classifier — SideNet must train independently on coordinates. See [`docs/backprop_and_differentiability.md`](docs/backprop_and_differentiability.md).
-
-### Benchmark
-
-Random 80/20 split within one track (714 frames, ~22k cones):
-
-| Method      | Val Acc.  | Params | Idea                                   |
-| ----------- | --------- | ------ | -------------------------------------- |
-| k-NN (k=5)  | 47.3%     | 0      | geometric neighbor vote (≈ chance)     |
-| PointNet    | 79.9%     | 1.1M   | global max pool                        |
-| PointNet++  | 83.1%     | 65K    | hierarchical sampling                  |
-| Transformer | 92.4%     | 100K   | self-attention over cones              |
-| **DGCNN**   | **95.6%** | 91K    | EdgeConv (explicit k-NN edge features) |
-
-EdgeConv's explicit `(neighbor − self)` encoding beats the Transformer's implicit attention; k-NN at 47% shows proximity voting alone is useless. DGCNN runs < 1 ms/frame at 91K params.
-
-### Architecture
-
-The default Transformer variant: `Linear(D→32)+ReLU` token features concatenated with 8-frequency sin/cos positional encoding of (x, y) → `LayerNorm` → 3× `TransformerEncoder` (d=64, nhead=4, FFN=128) → `Linear(64→2)`. Self-attention runs across cones within a frame. Input modes (`input_mode`): `xy` / `xyz` / `xyzs` (default).
-
-### Train & infer
-
-```bash
-git clone git@github.com:Functionhx/SideNet.git && cd SideNet
-conda activate openpcdet
-
-python train_sidenet.py configs/dgcnn.yaml           # train a chosen architecture
-python train_sidenet.py --epochs 200 --lr 0.001      # or override hyper-params
-python infer.py --ckpt sidenet.pth --data-dir /path/to/sidenet_data
-```
-
-Edit the absolute `data_dir` / `save_dir` paths in `config.yaml` and `configs/*.yaml` for your machine.
-
-**Data format** (from bitfsd-generator), one cone per line:
-
-```text
-x y z dx dy dz heading class_name Left|Right
-```
-
-Only `x y z` and the trailing side label are used. Augmentation (Z-rotation ±15°, scale ±3%, noise σ=0.02) preserves labels — no flips, since flipping X/Y would swap Left↔Right.
-
-### Related
-
-- **[bitfsd-generator](https://github.com/Functionhx/bitfsd-generator)** — generates SideNet's training data.
-- **[OpenPCDet](https://github.com/open-mmlab/OpenPCDet)** — framework for the upstream 3D detector.
-
----
-
-## 📄 License
+## License
 
 [MIT](LICENSE) © Yuchen Fan

@@ -27,7 +27,7 @@ y = F.softmax(x)    # softmax: 有解析梯度
 y = F.cross_entropy(logits, labels)  # 内部 softmax + log + NLL，全程可导
 ```
 
-只要操作是**连续的、平滑的**（输入微小变化 → 输出微小变化），就能求导。
+训练需要的是框架能够为当前计算路径定义有用的梯度。操作不必处处平滑：例如 ReLU 在 0 处不可微，但框架采用约定的次梯度；真正的问题通常是离散 index/selection 无法对“选中了谁”提供连续梯度。
 
 ## 不可导操作：训练的断点
 
@@ -37,7 +37,7 @@ x = torch.tensor([1.5, -2.3, 0.8], requires_grad=True)
 
 y = x.argmax()       # 输出: 0 (索引)，离散变化，梯度为 0 或不存在
 y = x > 0            # 输出: [True, False, True]，布尔值不可导
-y = sorted_x = x.sort()  # 排序操作，排列不可导
+y = sorted_x = x.sort()  # values 可回传；离散 permutation/index 不可导
 y = x[0] if x[0] > 0 else x[1]  # 条件分支，不同输入走不同路径
 ```
 
@@ -91,7 +91,7 @@ CenterHead 输出: (B, C, H, W) 密集 heatmap，每个像素都有预测值
 
 这就好比学投篮：训练时教练直接告诉你"手腕角度偏了 5 度"（连续梯度信号），不需要你先投中再评价。
 
-## SideNet：为什么只能串联
+## 当前 coordinate-only SideNet：为什么采用串联
 
 ```
 CenterPoint 推理 → 检测框 (离散坐标)
@@ -100,15 +100,17 @@ CenterPoint 推理 → 检测框 (离散坐标)
                   SideNet → Left/Right
 ```
 
-SideNet 在 Postprocessor 之后接收离散坐标。这个接口本身不可导（坐标来自 argmax），所以 SideNet **只能单独训练**（用 GT 坐标），**不能端到端微调** CenterPoint。
+当前 SideNet 在 Postprocessor 之后接收离散选择出的 box。按这个接口，side loss 不能穿过 argmax/NMS 去改变“哪些 box 被选中”，所以当前 DGCNN baseline 采用独立训练。
 
 ```
 ✅ SideNet 单独训练:
    GT 坐标 → SideNet → CrossEntropyLoss(Left/Right)
 
-❌ 不能联合训练:
+❌ 当前 post-NMS coordinate 接口不能直接联合训练:
    PointCloud → CenterPoint → argmax (断点!) → SideNet → loss
 ```
+
+这不是说整个系统在数学上只能两阶段。若改变训练接口，可以在 GT center 或 dense BEV feature 上加 auxiliary side head，或把 Left/Right 设为 detector 的 multi-task target；这些路径不需要对 NMS 的离散选择求导。准确结论是：**当前 post-NMS 坐标接口是两阶段；端到端需要改训练目标或接口。**
 
 ## 什么可以训练，什么不行
 
@@ -124,8 +126,8 @@ SideNet 在 Postprocessor 之后接收离散坐标。这个接口本身不可导
 | `torch.where(condition)` | 部分✅ | 注意：只对选择的分支求导 |
 | **argmax / argmin** | ❌ | heatmap 解码 |
 | **阈值判断 (>, <)** | ❌ | NMS 过滤 |
-| **排序 / Top-K** | ❌ | NMS 按分数排序 |
-| **稀疏索引 gather** | ❌ | 不可导，但前向值可当输入 |
+| **排序 / Top-K** | 部分✅ | selected values 可回传；离散 index/排列不可导 |
+| **稀疏索引 gather** | 部分✅ | 对 gathered source values 可导；对 index 不可导 |
 | **条件分支 (if)** | ❌ | 控制流中断计算图 |
 | **离散采样** | ❌ | Gumbel-Softmax 可作为近似 |
 
@@ -134,4 +136,4 @@ SideNet 在 Postprocessor 之后接收离散坐标。这个接口本身不可导
 > 训练看 loss graph，推理看后处理。  
 > 连续值都行，离散值都断。  
 > argmax 解码，NMS 过滤，这两步只能在推理路径上。  
-> 联合训练要打通这两步——要么重写（DETR 式），要么放弃（两阶段训练）。
+> 要让 side loss 改变 detector 的离散选择，需要重写训练接口；也可以在 NMS 前增加独立可导的 auxiliary target。

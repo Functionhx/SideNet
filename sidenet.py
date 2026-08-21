@@ -1,10 +1,4 @@
-"""
-SideNet: Left/Right cone classifiers for point-cloud perception.
-
-Two architectures:
-- SideNet (Transformer): self-attention over cones, good for global context
-- DGCNN (EdgeConv): k-NN edge convolutions, better for local geometry
-"""
+"""SideNet point-set models for per-cone boundary-side classification."""
 
 import math
 import torch
@@ -15,6 +9,7 @@ import torch.nn.functional as F
 # ═══════════════════════════════════════════════════════════════════════════
 # Shared utilities
 # ═══════════════════════════════════════════════════════════════════════════
+
 
 class PositionalEncoding(nn.Module):
     """Sin/cos positional encoding for x, y coordinates."""
@@ -31,7 +26,7 @@ class PositionalEncoding(nn.Module):
 
         encodings = []
         for i in range(self.max_freq):
-            freq = math.pi * (2 ** i)
+            freq = math.pi * (2**i)
             encodings.append(torch.sin(freq * x_flat))
             encodings.append(torch.cos(freq * x_flat))
             encodings.append(torch.sin(freq * y_flat))
@@ -39,7 +34,7 @@ class PositionalEncoding(nn.Module):
 
         enc = torch.cat(encodings, dim=-1)
         if enc.shape[-1] > self.d_model:
-            enc = enc[:, :self.d_model]
+            enc = enc[:, : self.d_model]
         elif enc.shape[-1] < self.d_model:
             enc = F.pad(enc, (0, self.d_model - enc.shape[-1]))
 
@@ -52,12 +47,15 @@ class PositionalEncoding(nn.Module):
 # Transformer SideNet (original)
 # ═══════════════════════════════════════════════════════════════════════════
 
+
 class TransformerEncoderLayer(nn.Module):
     """Single Transformer encoder block."""
 
     def __init__(self, d_model, nhead, dim_feedforward=128, dropout=0.1):
         super().__init__()
-        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=True)
+        self.self_attn = nn.MultiheadAttention(
+            d_model, nhead, dropout=dropout, batch_first=True
+        )
         self.linear1 = nn.Linear(d_model, dim_feedforward)
         self.dropout = nn.Dropout(dropout)
         self.linear2 = nn.Linear(dim_feedforward, d_model)
@@ -91,26 +89,42 @@ class SideNet(nn.Module):
 
     INPUT_DIMS = {"xy": 2, "xyz": 3, "xyzs": 4}
 
-    def __init__(self, input_mode="xyz", d_model=64, nhead=4, num_layers=3,
-                 dim_feedforward=128, dropout=0.1):
+    def __init__(
+        self,
+        input_mode="xyz",
+        d_model=64,
+        nhead=4,
+        num_layers=3,
+        dim_feedforward=128,
+        dropout=0.1,
+        num_classes=2,
+    ):
         super().__init__()
+        if input_mode not in self.INPUT_DIMS:
+            raise ValueError(f"Unsupported input_mode: {input_mode}")
+        if d_model < 8:
+            raise ValueError("d_model must be at least 8")
         self.input_mode = input_mode
         self.d_model = d_model
-        input_dim = self.INPUT_DIMS.get(input_mode, 4)
+        input_dim = self.INPUT_DIMS[input_mode]
 
-        self.pos_enc = PositionalEncoding(d_model=32)
+        pos_dim = d_model // 2
+        feature_dim = d_model - pos_dim
+        self.pos_enc = PositionalEncoding(d_model=pos_dim)
         self.input_proj = nn.Sequential(
-            nn.Linear(input_dim, 32),
+            nn.Linear(input_dim, feature_dim),
             nn.ReLU(),
         )
         self.input_norm = nn.LayerNorm(d_model)
 
-        self.layers = nn.ModuleList([
-            TransformerEncoderLayer(d_model, nhead, dim_feedforward, dropout)
-            for _ in range(num_layers)
-        ])
+        self.layers = nn.ModuleList(
+            [
+                TransformerEncoderLayer(d_model, nhead, dim_feedforward, dropout)
+                for _ in range(num_layers)
+            ]
+        )
 
-        self.head = nn.Linear(d_model, 2)
+        self.head = nn.Linear(d_model, num_classes)
         self._init_weights()
 
     def _init_weights(self):
@@ -134,7 +148,7 @@ class SideNet(nn.Module):
 
         key_padding_mask = None
         if N > 0:
-            is_pad = (points.abs().sum(dim=-1) == 0)
+            is_pad = points.abs().sum(dim=-1) == 0
             if is_pad.any():
                 key_padding_mask = is_pad
 
@@ -160,19 +174,17 @@ class SideNet(nn.Module):
 # DGCNN (EdgeConv) — better for local geometric classification
 # ═══════════════════════════════════════════════════════════════════════════
 
+
 def knn(x, k):
     """k-nearest neighbors. x: (B, N, D) → idx: (B, N, k)."""
+    if x.shape[1] < 2:
+        return torch.empty(x.shape[0], x.shape[1], 0, dtype=torch.long, device=x.device)
     inner = -2 * torch.matmul(x, x.transpose(2, 1))
-    xx = (x ** 2).sum(dim=-1, keepdim=True)
+    xx = (x**2).sum(dim=-1, keepdim=True)
     pairwise = xx + inner + xx.transpose(2, 1)
-    # Exclude self: set diagonal to large value
-    idx = pairwise.topk(k=min(k + 1, x.shape[1]), dim=-1, largest=False)[1]
-    # Remove self-loops
-    B, N = x.shape[0], x.shape[1]
-    mask = (idx != torch.arange(N, device=x.device).view(1, N, 1)).any(dim=-1, keepdim=True)
-    # Actually, simpler: just take top k+1 neighbors (includes self) and keep top k excluding self
-    idx = pairwise.topk(k=k + 1, dim=-1, largest=False)[1][:, :, 1:]
-    return idx
+    pairwise.diagonal(dim1=1, dim2=2).fill_(float("inf"))
+    k = min(k, x.shape[1] - 1)
+    return pairwise.topk(k=k, dim=-1, largest=False)[1]
 
 
 def get_graph_feature(x, k=16):
@@ -213,10 +225,11 @@ class EdgeConvBlock(nn.Module):
         B, N, D = x.shape
         k = min(self.k, N - 1)
         if k < 1:
-            return x
+            isolated = torch.cat([torch.zeros_like(x), x], dim=-1).unsqueeze(2)
+            return self.mlp(isolated).squeeze(2)
         edge = get_graph_feature(x, k=k)  # (B, N, k, 2*D)
-        edge = self.mlp(edge)              # (B, N, k, out_dim)
-        out = edge.max(dim=2)[0]           # (B, N, out_dim)
+        edge = self.mlp(edge)  # (B, N, k, out_dim)
+        out = edge.max(dim=2)[0]  # (B, N, out_dim)
         return out
 
 
@@ -227,8 +240,8 @@ class DGCNN(nn.Module):
     Architecture: input → EdgeConv(64) → EdgeConv(64) → EdgeConv(128) → MLP → logits
 
     EdgeConv explicitly computes features between each cone and its k nearest
-    neighbors, which directly captures the local geometry needed to distinguish
-    left-boundary cones from right-boundary cones.
+    neighbors. This is a useful local-geometry bias, but it does not by itself
+    guarantee track-topology awareness or Left/Right identifiability.
 
     Args:
         input_dim: number of input features (2, 3, or 4)
@@ -237,7 +250,9 @@ class DGCNN(nn.Module):
         dropout: dropout rate for final MLP
     """
 
-    def __init__(self, input_dim=4, k=16, hidden_dims=(64, 64, 128), dropout=0.1):
+    def __init__(
+        self, input_dim=4, k=16, hidden_dims=(64, 64, 128), dropout=0.1, num_classes=2
+    ):
         super().__init__()
         self.k = k
 
@@ -256,7 +271,7 @@ class DGCNN(nn.Module):
             nn.Linear(128, 64),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(64, 2),
+            nn.Linear(64, num_classes),
         )
         self._init_weights()
 
@@ -309,12 +324,13 @@ class DGCNN(nn.Module):
 # PointNet++ — hierarchical point set abstraction + feature propagation
 # ═══════════════════════════════════════════════════════════════════════════
 
+
 def square_distance(src, dst):
     B, N, _ = src.shape
     _, M, _ = dst.shape
     dist = -2 * torch.matmul(src, dst.permute(0, 2, 1))
-    dist += (src ** 2).sum(dim=-1, keepdim=True)
-    dist += (dst ** 2).sum(dim=-1, keepdim=True).permute(0, 2, 1)
+    dist += (src**2).sum(dim=-1, keepdim=True)
+    dist += (dst**2).sum(dim=-1, keepdim=True).permute(0, 2, 1)
     return dist.clamp(min=1e-10)
 
 
@@ -323,10 +339,12 @@ def farthest_point_sample(xyz, npoint):
     device = xyz.device
     centroids = torch.zeros(B, npoint, dtype=torch.long, device=device)
     distance = torch.ones(B, N, device=device) * 1e10
-    farthest = torch.randint(0, N, (B,), device=device)
+    # A deterministic first center keeps validation and inference repeatable.
+    centroid = xyz.mean(dim=1, keepdim=True)
+    farthest = ((xyz - centroid) ** 2).sum(dim=-1).max(dim=-1)[1]
     for i in range(npoint):
         centroids[:, i] = farthest
-        centroid = xyz[torch.arange(B), farthest, :].view(B, 1, 3)
+        centroid = xyz[torch.arange(B, device=device), farthest, :].view(B, 1, 3)
         dist = ((xyz - centroid) ** 2).sum(dim=-1)
         mask = dist < distance
         distance[mask] = dist[mask]
@@ -337,13 +355,12 @@ def farthest_point_sample(xyz, npoint):
 def query_ball_point(radius, nsample, xyz, new_xyz):
     B, N, _ = xyz.shape
     _, S, _ = new_xyz.shape
-    group_idx = torch.arange(N, device=xyz.device).view(1, 1, N).expand(B, S, -1).clone()
     dist = square_distance(new_xyz[:, :, :3], xyz[:, :, :3])
-    group_idx[dist > radius ** 2] = N
-    group_idx = group_idx.sort(dim=-1)[0][:, :, :nsample]
-    group_first = group_idx[:, :, 0].unsqueeze(-1).expand(-1, -1, nsample).clone()
-    group_idx[group_idx >= N] = group_first[group_idx >= N]
-    return group_idx
+    masked_dist = dist.masked_fill(dist > radius**2, float("inf"))
+    k = min(nsample, N)
+    neighbor_dist, group_idx = masked_dist.topk(k, dim=-1, largest=False)
+    nearest = dist.argmin(dim=-1, keepdim=True).expand(-1, -1, k)
+    return torch.where(torch.isfinite(neighbor_dist), group_idx, nearest)
 
 
 class SetAbstraction(nn.Module):
@@ -363,21 +380,31 @@ class SetAbstraction(nn.Module):
         B, N, _ = xyz.shape
         npoint = min(self.npoint, N)
         fps_idx = farthest_point_sample(xyz, npoint)
-        new_xyz = xyz[torch.arange(B).unsqueeze(-1), fps_idx, :]
+        batch_idx = torch.arange(B, device=xyz.device).unsqueeze(-1)
+        new_xyz = xyz[batch_idx, fps_idx, :]
 
         idx = query_ball_point(self.radius, self.nsample, xyz, new_xyz)
 
         # Gather grouped xyz: idx (B, npoint, nsample) → xyz (B, N, 3)
-        B_idx = torch.arange(B, device=xyz.device).view(B, 1, 1).expand(-1, npoint, self.nsample)
-        grouped_xyz = xyz[B_idx, idx, :] - new_xyz.unsqueeze(2)  # (B, npoint, nsample, 3)
+        n_neighbors = idx.shape[-1]
+        B_idx = (
+            torch.arange(B, device=xyz.device)
+            .view(B, 1, 1)
+            .expand(-1, npoint, n_neighbors)
+        )
+        grouped_xyz = xyz[B_idx, idx, :] - new_xyz.unsqueeze(
+            2
+        )  # (B, npoint, nsample, 3)
 
         if features is not None:
             _, C, _ = features.shape
             # Gather features: idx (B, npoint, nsample) → features (B, C, N)
-            features_exp = features.unsqueeze(3).expand(-1, -1, -1, self.nsample)
+            features_exp = features.unsqueeze(3).expand(-1, -1, -1, n_neighbors)
             n_idx_f = idx.unsqueeze(1).expand(-1, C, -1, -1)
             grouped_feat = torch.gather(features_exp, 2, n_idx_f)
-            grouped_feat = torch.cat([grouped_xyz.permute(0, 3, 1, 2), grouped_feat], dim=1)
+            grouped_feat = torch.cat(
+                [grouped_xyz.permute(0, 3, 1, 2), grouped_feat], dim=1
+            )
         else:
             grouped_feat = grouped_xyz.permute(0, 3, 1, 2)
 
@@ -410,11 +437,15 @@ class FeaturePropagation(nn.Module):
 
             idx_f = idx.unsqueeze(1).expand(-1, feat2.shape[1], -1, -1)
             interp_feat = torch.gather(
-                feat2.unsqueeze(-1).expand(-1, -1, -1, min(3, S)),
-                dim=2, index=idx_f)
+                feat2.unsqueeze(-1).expand(-1, -1, -1, min(3, S)), dim=2, index=idx_f
+            )
             interpolated = (interp_feat * weight.unsqueeze(1)).sum(dim=-1)
 
-        new_feat = torch.cat([interpolated, feat1], dim=1) if feat1 is not None else interpolated
+        new_feat = (
+            torch.cat([interpolated, feat1], dim=1)
+            if feat1 is not None
+            else interpolated
+        )
         return self.mlp(new_feat)
 
 
@@ -429,7 +460,7 @@ class PointNet2(nn.Module):
     Classifier: 64 → 32 → 2
     """
 
-    def __init__(self, input_dim=4, dropout=0.1):
+    def __init__(self, input_dim=4, dropout=0.1, num_classes=2):
         super().__init__()
         self.sa1 = SetAbstraction(16, 5.0, 16, input_dim + 3, [32, 32, 64])
         self.sa2 = SetAbstraction(8, 10.0, 8, 64 + 3, [64, 64, 128])
@@ -437,8 +468,10 @@ class PointNet2(nn.Module):
         self.fp1 = FeaturePropagation(64 + input_dim, [64, 64])
 
         self.classifier = nn.Sequential(
-            nn.Conv1d(64, 32, 1), nn.ReLU(), nn.Dropout(dropout),
-            nn.Conv1d(32, 2, 1),
+            nn.Conv1d(64, 32, 1),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Conv1d(32, num_classes, 1),
         )
 
     def forward(self, points, return_logits=True):
@@ -447,7 +480,10 @@ class PointNet2(nn.Module):
             points = points.unsqueeze(0)
         B, N, D = points.shape
 
-        xyz = points[..., :3]
+        if D >= 3:
+            xyz = points[..., :3]
+        else:
+            xyz = F.pad(points[..., :2], (0, 1))
         features = points.permute(0, 2, 1)
 
         xyz1, feat1 = self.sa1(xyz, features)
@@ -475,6 +511,7 @@ class PointNet2(nn.Module):
 # PointNet — per-point MLP + global max pool, no hierarchy, no neighbors
 # ═══════════════════════════════════════════════════════════════════════════
 
+
 class PointNet(nn.Module):
     """
     Original PointNet for per-point classification.
@@ -485,23 +522,35 @@ class PointNet(nn.Module):
     explicit neighbor queries — it relies on the global max pool for context.
     """
 
-    def __init__(self, input_dim=4, dropout=0.1):
+    def __init__(self, input_dim=4, dropout=0.1, num_classes=2):
         super().__init__()
 
         self.local_mlp = nn.Sequential(
-            nn.Conv1d(input_dim, 64, 1), nn.BatchNorm1d(64), nn.ReLU(),
-            nn.Conv1d(64, 128, 1), nn.BatchNorm1d(128), nn.ReLU(),
+            nn.Conv1d(input_dim, 64, 1),
+            nn.BatchNorm1d(64),
+            nn.ReLU(),
+            nn.Conv1d(64, 128, 1),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
         )
         self.global_mlp = nn.Sequential(
-            nn.Conv1d(128, 1024, 1), nn.BatchNorm1d(1024), nn.ReLU(),
+            nn.Conv1d(128, 1024, 1),
+            nn.BatchNorm1d(1024),
+            nn.ReLU(),
         )
         self.classifier = nn.Sequential(
-            nn.Conv1d(1024 + 128, 512, 1), nn.BatchNorm1d(512), nn.ReLU(),
+            nn.Conv1d(1024 + 128, 512, 1),
+            nn.BatchNorm1d(512),
+            nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Conv1d(512, 256, 1), nn.BatchNorm1d(256), nn.ReLU(),
+            nn.Conv1d(512, 256, 1),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Conv1d(256, 128, 1), nn.BatchNorm1d(128), nn.ReLU(),
-            nn.Conv1d(128, 2, 1),
+            nn.Conv1d(256, 128, 1),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
+            nn.Conv1d(128, num_classes, 1),
         )
 
     def forward(self, points, return_logits=True):
@@ -529,3 +578,45 @@ class PointNet(nn.Module):
 
     def predict_probs(self, points):
         return self.forward(points, return_logits=False)
+
+
+def build_model(model_cfg, data_cfg):
+    """Build a SideNet model from the YAML model/data sections."""
+    architecture = model_cfg.get("architecture", "dgcnn")
+    input_mode = data_cfg.get("input_mode", "xyz")
+    if input_mode not in SideNet.INPUT_DIMS:
+        raise ValueError(f"Unsupported input_mode: {input_mode}")
+    input_dim = SideNet.INPUT_DIMS[input_mode]
+    num_classes = int(data_cfg.get("num_classes", 2))
+
+    if architecture == "dgcnn":
+        return DGCNN(
+            input_dim=input_dim,
+            k=model_cfg.get("dgcnn_k", 16),
+            hidden_dims=model_cfg.get("dgcnn_dims", [64, 64, 128]),
+            dropout=model_cfg.get("dropout", 0.1),
+            num_classes=num_classes,
+        )
+    if architecture == "pointnet2":
+        return PointNet2(
+            input_dim=input_dim,
+            dropout=model_cfg.get("dropout", 0.1),
+            num_classes=num_classes,
+        )
+    if architecture == "pointnet":
+        return PointNet(
+            input_dim=input_dim,
+            dropout=model_cfg.get("dropout", 0.1),
+            num_classes=num_classes,
+        )
+    if architecture == "transformer":
+        return SideNet(
+            input_mode=input_mode,
+            d_model=model_cfg.get("d_model", 64),
+            nhead=model_cfg.get("nhead", 4),
+            num_layers=model_cfg.get("num_layers", 3),
+            dim_feedforward=model_cfg.get("dim_feedforward", 128),
+            dropout=model_cfg.get("dropout", 0.1),
+            num_classes=num_classes,
+        )
+    raise ValueError(f"Architecture {architecture!r} does not define a trainable model")

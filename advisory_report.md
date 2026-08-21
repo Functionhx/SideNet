@@ -1,5 +1,7 @@
 # FSD 锥桶左右分类项目汇报
 
+> **历史快照说明（2026-08-20）：**本文件保留当时的阶段汇报，不再作为当前运行说明。历史 DGCNN 95.6% 已在固定 legacy 条件下完整复现到 94.68%（4113/4344），能力量级得到确认，但 random-frame 条件不能代表 unseen-track 泛化。当前系统定位、ego-frame / track-family holdout 协议和下一步见 [`docs/ENGINEERING_REVIEW.md`](docs/ENGINEERING_REVIEW.md) 与 [`README.md`](README.md)。
+
 ## 问题定义
 
 Formula Student Driverless（FSD）比赛中，赛车需要通过锥桶识别赛道边界。规则规定：
